@@ -265,13 +265,16 @@ vec3 ssCelestialDisc(vec3 color, vec2 uv, vec3 viewDir, vec3 lightDir, vec3 dirW
                      sampler2D sceneTex, sampler2D depthTex, sampler2D depthTex1,
                      vec2 texel, mat4 proj,
                      vec3 discColor, float cosEdge, float eraseAngle,
-                     float haloAmount, int phase) {
+                     float haloAmount, float celElevW, int phase) {
 #ifdef SS_ENABLE_ROUND_SUN
-    // 天体自己在地平线以下：不画也不擦。这条同时实现
-    // "白天只处理太阳、夜里只处理月亮"，交界时两个都贴地平线、两个都处理。
-    float elev = dirW.y;
-    if (elev < -0.098) return color;
-    float hf = ssHorizonFactor(elev);
+    // 【v1.7.5】这里原来用的是 dirW.y —— 那是"当前这个像素"的仰角，不是天体的仰角！
+    // 于是只要像素落在屏幕上地平线以下（日落时太阳的像素几乎全在那一带），
+    // 函数就直接 return：既不算圆盘、也不擦原版方块日月，方块日月就这么露出来了。
+    // 现在改用 celElevW（天体自身的世界仰角，由调用方算好传进来），
+    // 并且把"不画"和"不擦"拆开：只有天体掉到地平线约 33° 以下才彻底收工，
+    // 圆盘本体的亮度仍然由 hf 压到 0。
+    if (celElevW < -0.55) return color;
+    float hf = ssHorizonFactor(celElevW);
 
     float cosA = dot(normalize(viewDir), normalize(lightDir));
     if (cosA <= cos(eraseAngle * 1.65)) {
@@ -289,14 +292,14 @@ vec3 ssCelestialDisc(vec3 color, vec2 uv, vec3 viewDir, vec3 lightDir, vec3 dirW
     if (rPx < 2.0) return color;
 
     float pd = length((uv - cUV) / texel) / rPx;
-    if (pd > 1.22) return color;
+    if (pd > 1.34) return color;
 
     // 圆盘自身的屏幕半径（用来把像素坐标归一化到圆盘坐标系）
     vec3 discEdge = normalize(d * cosEdge + axis * sin(max(cosEdge, 1.0e-4)));
     float rDisc = length((ssProjectToScreen(discEdge, proj) - cUV) / texel);
 
     // ---- 取色：先采真天空，失败就解析算 ----
-    float rOut = rPx * 1.20;
+    float rOut = rPx * 1.12;
     vec3 sky = vec3(0.0);
     float valid = 0.0;
 
@@ -311,14 +314,17 @@ vec3 ssCelestialDisc(vec3 color, vec2 uv, vec3 viewDir, vec3 lightDir, vec3 dirW
     }
 
     if (valid < 1.0) {
+        // 环上取 8 点求平均（不再取 min）：min 会把更高处更蓝的天空当成擦除色，
+        // 在雾带里糊出一块比周围更蓝的斑。平均值更贴近这一圈的真实均值。
         for (int i = 0; i < 8; i++) {
             float a = float(i) * 0.7853982;
             vec2 ps = clamp(cUV + vec2(cos(a), sin(a)) * (rOut * texel),
                             vec2(0.002), vec2(0.998));
             if (!ssSkyPixel(depthTex, depthTex1, ps)) continue;
-            sky = min(sky, texture2D(sceneTex, ps).rgb);
+            sky += texture2D(sceneTex, ps).rgb;
             valid += 1.0;
         }
+        if (valid > 0.0) sky /= valid;
     }
 
     if (valid < 1.0) {
@@ -350,7 +356,7 @@ vec3 ssCelestialDisc(vec3 color, vec2 uv, vec3 viewDir, vec3 lightDir, vec3 dirW
     vec3 target = sky + body + discColor * halo * hf;
 
     // 向外羽化：正好盖住原版方块日月，外加一圈渐变过渡，接缝看不见
-    float m = smoothstep(1.18, 0.96, pd);
+    float m = smoothstep(1.30, 1.04, pd);
     return mix(color, target, m);
 #else
     return color;

@@ -115,7 +115,7 @@ void main() {
 #endif
 
     // ---------- 正圆日月（中 / 高配） ----------
-    // 角半径 3.34°（Complementary 同款）；外面套一个 12° 的擦除圈，
+    // 角半径 3.34°（Complementary 同款）；外面套一个 13.5° 的擦除圈，
     // 把原版方块日月换成周围天空色，只留中间那个圆盘
 #ifdef SS_ENABLE_ROUND_SUN
     if (isSky) {
@@ -123,17 +123,22 @@ void main() {
         vec3 skyDirW = normalize(mat3(gbufferModelViewInverse) * skyDir);
         vec3 sunDirW = normalize(mat3(gbufferModelViewInverse) * sunPosition);
 
-        // 0.9983 / 12° 擦除圈：数值照 Complementary r5.9 最高配的 sunSizeFactor1。
-        // 天体自己在地平线以下时函数会直接跳过，所以白天只处理太阳、
-        // 夜里只处理月亮，日出日落交界两个都贴地平线、两个都处理。
+        // 0.9983（3.34° 圆盘）+ 13.5° 擦除圈。
+        // 【v1.7.5】擦除不再随天体落到地平线以下而停止（见 ss_atmosphere 里的 elev 门限），
+        // 只是圆盘本体被地平线因子压到 0 —— 原版方块日月仍然会被抹掉。
+        // 擦除圈从 12° 放大到 13.5°，给投影误差留余量。
+        // 天体自身的世界仰角（不能用像素的 dirW.y，见 ss_atmosphere 里的注释）
+        float sunElevW = normalize(mat3(gbufferModelViewInverse) * sunPosition).y;
+        float moonElevW = normalize(mat3(gbufferModelViewInverse) * moonPosition).y;
+
         color = ssCelestialDisc(color, uv, skyDir, sunPosition, skyDirW, sunDirW,
                                 fogColor, vec3(1.00, 0.80, 0.52) * 0.55,
                                 colortex0, depthtex0, depthtex1, texel, gbufferProjection,
-                                vec3(1.00, 0.92, 0.76) * 3.4, 0.9983, 0.2094, 0.16, -1);
+                                vec3(1.00, 0.92, 0.76) * 3.4, 0.9983, 0.235, 0.16, sunElevW, -1);
         color = ssCelestialDisc(color, uv, skyDir, moonPosition, skyDirW, sunDirW,
                                 fogColor, vec3(0.55, 0.64, 0.92) * 0.10,
                                 colortex0, depthtex0, depthtex1, texel, gbufferProjection,
-                                vec3(0.74, 0.81, 1.00) * 1.4, 0.9983, 0.2094, 0.10, moonPhase);
+                                vec3(0.74, 0.81, 1.00) * 1.4, 0.9983, 0.235, 0.10, moonElevW, moonPhase);
     }
 #endif
 
