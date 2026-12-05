@@ -148,219 +148,160 @@ vec3 ssVolumetricClouds(vec3 worldDir, vec3 camPos, vec3 sunDir, float t,
 #endif
 
 
-// ---------------- 平面云（Krpmon 同款思路） ----------------
-// 不做 raymarch：视线与云层平面求交，在交点处只采一次噪声。
-// 因为每像素只有一个确定值、没有抖动、没有可见的步进分层，
-// 所以镜头怎么动云都不会闪、不会爬行 —— 这正是体积云"乱动"的根源。
-// 云层有真实高度（CL_ALT），所以飞上去能真的穿过去，不是永远在天边。
-vec3 ssCloudFlat(vec3 worldDir, vec3 camPos, vec3 sunDir, float t,
-                 vec3 sunColor, vec3 ambientColor, out float transmittance) {
-    transmittance = 1.0;
-    // 云是一层真实存在高度的平面（MC 里的云在 y≈192），做真正的射线-平面求交，
-    // 所以飞上去能真的穿过去，不是永远在天边。
+// 云形噪声（v1.8.0 重做）：三档频带 × 3 个八度
+//
+// 旧版 ssFbm2 的权重是 0.6 / 0.28 / 0.12 —— 全压在低频，结果是天上只有
+// 几个巨大的软疙瘩，彼此贴在一起，看着就是"一坨一坨连成一片"。
+// 这里把频带拆细：低频给大团轮廓、中频给主体、高频给边缘的碎须，
+// 权重 0.30 / 0.45 / 0.25（越靠边缘细节越足，云才不会像棉花糖）。
+// fine 用来随距离淡掉高频，远处的细碎边缘不会闪烁。
+float ssCloudBand(vec2 p, float fine) {
+    float wLow = 0.30;
+    float wMid = 0.45;
+    float wHigh = 0.25 * fine;
+    return (ssNoise2(p * 0.5) * wLow
+          + ssNoise2(p) * wMid
+          + ssNoise2(p * 2.0) * wHigh) / (wLow + wMid + wHigh);
+}
+
+float ssCloudShape(vec2 p, float fine) {
+    return ssCloudBand(p, fine) * 0.62
+         + ssCloudBand(p * 2.0 + 7.3, fine) * 0.27
+         + ssCloudBand(p * 4.1 + 13.9, fine) * 0.11;
+}
+
+// ---------------- 平面云（自写版，v1.9.0） ----------------
+// 仍是"视线与云层平面求交、每像素采一次噪声"的平面云：没有步进、不抖动、
+// 镜头怎么动都不闪。但把"怎么长"和"怎么亮"都重做了：
+//
+//   1) 形状：频带拆细（低/中/高 0.30/0.45/0.25）× 三个八度 + 域扭曲 + 边缘侵蚀，
+//      大团、碎边、缝隙都在，不再是几个软疙瘩铺满天空；
+//   2) 受光：把密度当"厚度"，用密度场的坡度算出伪法线，再跟太阳方向点乘。
+//      这是"蓬松"的关键 —— 顶面积光、背光坡面转暗、云底偏灰蓝，
+//      以前只有一个常数亮度 + 一点环采阴影，看着就是棉花糖；
+//   3) 卷云：上面再挂一层又薄又长的丝状高云（横向拉长、半透明），
+//      给天空一点"轻浮"的层次，不是一律积云。
+
+// 积云层：返回"云色 × 覆盖率"与透过率，供 final 做 color*T + col 的合成
+vec3 ssCumulus(vec3 worldDir, vec3 camPos, vec3 sunDir, float t,
+               vec3 sunColor, vec3 ambientColor, out float trans) {
+    trans = 1.0;
     const float CL_ALT = 190.0;
-    if (abs(worldDir.y) < 1.0e-3) {
-        return vec3(0.0);
-    }
     float dz = CL_ALT - camPos.y;
-    float tHit = dz / worldDir.y;
-    if (tHit <= 0.5 || tHit > 1100.0) {
-        return vec3(0.0);
-    }
+    float tHit = dz / max(worldDir.y, 1.0e-4);
+    if (worldDir.y < 1.0e-3 || tHit > 1100.0) return vec3(0.0);
+
     float nearFade = smoothstep(0.0, 3.0, tHit);
     float farFade  = 1.0 - smoothstep(700.0, 1100.0, tHit);
 
-    // 交点用相机相对坐标，再叠相机水平位置（取模 256 格）把图案钉在世界里
     vec2 hit = worldDir.xz * tHit;
     hit += vec2(mod(camPos.x, 256.0), mod(camPos.z, 256.0));
     hit += vec2(t * 0.0035, t * 0.0016);
 
-    vec2 q = hit * 0.020;
+    vec2 q = hit * 0.040;
 
 #if CLOUDS == 2
-    float amount  = 0.08;
-    float opacity = 0.30;
+    float amount  = 0.06;
+    float opacity = 0.26;
 #else
-    float amount  = -0.05;
-    float opacity = 0.20;
+    float amount  = 0.02;
+    float opacity = 0.22;
 #endif
 
-    // 主密度场：软阈值塑形（Krpmon get_clouds_flat 的写法），
-    // 低噪声直接抹掉、高噪声保留，中间一段平滑过渡，边缘不会硬切
-    float dens = ssFbm2(q);
-    dens *= smoothstep(0.0, 0.4 - opacity, dens - 0.55 + amount);
+    // 远处淡掉高频细节，避免细碎边缘在远处抖动
+    float fine = 1.0 - smoothstep(420.0, 900.0, tHit);
 
-    // 细节层在大团之间抠出缝隙，避免所有云粘成一整片
-    float detail = ssFbm2(q * 2.7 + 31.0);
-    dens = max(dens - (detail - 0.5) * 0.22, 0.0);
+    // 域扭曲：把对称的圆疙瘩揉歪
+    vec2 warp = vec2(ssNoise2(q * 0.9 + 3.0), ssNoise2(q * 0.9 + 11.0)) - 0.5;
+    vec2 qw = q + warp * 0.28;
+
+    // 主密度场
+    float shape = ssCloudShape(qw, fine);
+    float dens = shape * smoothstep(0.0, 0.4 - opacity, shape - 0.55 + amount);
+    dens = clamp(dens * 1.8, 0.0, 1.0);
+
+    // 边缘侵蚀：再叠一层高频噪声，把团块边缘揉碎
+    float erode = ssNoise2(qw * 3.1 + 41.0);
+    dens = max(dens - (1.0 - erode) * 0.05 * fine, 0.0);
 
     dens *= nearFade * farFade;
-    if (dens < 0.004) {
-        return vec3(0.0);
-    }
+    if (dens < 0.004) return vec3(0.0);
 
-    const float DENSITY = 1.5;
-    transmittance = exp(-dens * DENSITY);
+    // ---- 受光：伪高度场法线 ----
+    // 只对"确实是云"的像素算，天空像素早已在上面 return 掉了，省一大截。
+    // 坡度用一档频带估（比整套 shape 便宜三分之二），够用。
+    const float E = 0.06;                 // q 单位
+    float wstep = E / 0.040;              // 对应的世界格数
+    float hA = ssCloudBand(qw, fine);
+    float hX = ssCloudBand(qw + vec2(E, 0.0), fine);
+    float hZ = ssCloudBand(qw + vec2(0.0, E), fine);
+    // 厚度起伏 55 格：太小像贴纸，太大像尖刺
+    vec3 nP = normalize(vec3(-(hX - hA) * 55.0 / wstep, 1.0, -(hZ - hA) * 55.0 / wstep));
 
-    // 吸收阴影层：朝太阳方向偏移再采一次，pow4 压出暗洞，
-    // 云团内部才有明暗层次，而不是一团均匀的白
-    float absor = ssFbm2(q + sunDir.xz * 0.30);
-    absor = pow(clamp(absor * 2.0, 0.0, 1.0), 4.0);
+    // 太阳方向抬一点（云的顶面本来就朝上受光），否则低太阳时整片发黑
+    vec3 sunP = normalize(vec3(sunDir.x, max(sunDir.y, 0.0) * 0.55 + 0.45, sunDir.z));
+    float ndl = max(dot(nP, sunP), 0.0);
 
-    // Henyey-Greenstein 前向散射：对着太阳方向有一圈亮边（银边）
-    float vdotl = dot(worldDir, sunDir);
-    float g = 0.7;
-    float hg = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * vdotl, 1.5);
-    hg = clamp(hg, 0.25, 4.0);    // 迎着太阳那侧的前向散射不能炸白
+    float shade = 0.22 + 1.05 * ndl;      // 顶面 1.27、背光面 0.22
+    vec3 cloudCol = ambientColor * (0.58 + 0.30 * shade) + sunColor * (shade * 0.95);
 
-    vec3 base = ambientColor * 0.55;
-    vec3 lit  = sunColor * hg * exp(-absor * DENSITY);
-    vec3 col  = base + lit;
+    // 银边：视线正对太阳、又处在云体薄边时的前向散射
+    float vdotl = max(dot(worldDir, sunDir), 0.0);
+    cloudCol += sunColor * pow(vdotl, 12.0) * pow(1.0 - dens, 4.0) * 0.55;
 
-    // 云顶受光的亮边
-    col += sunColor * pow(1.0 - dens, 5.0) * 0.30;
+    float T = exp(-dens * 1.6);
+    trans = T;
+    return cloudCol * (1.0 - T);
+}
 
-    return col * dens * DENSITY;
+// 卷云层：更高、更薄、拉成丝
+vec3 ssCirrus(vec3 worldDir, vec3 camPos, float t,
+              vec3 sunColor, vec3 ambientColor, out float trans) {
+    trans = 1.0;
+    const float CI_ALT = 252.0;
+    float dz = CI_ALT - camPos.y;
+    float tHit = dz / max(worldDir.y, 1.0e-4);
+    if (worldDir.y < 1.0e-3 || tHit > 1400.0) return vec3(0.0);
+
+    float farFade = 1.0 - smoothstep(900.0, 1400.0, tHit);
+
+    vec2 hit = worldDir.xz * tHit;
+    hit += vec2(mod(camPos.x, 256.0), mod(camPos.z, 256.0));
+    // 卷云飘得比积云快，方向也略微不同
+    hit += vec2(t * 0.012, t * 0.004);
+
+    // 横向拉长、纵向压扁 → 丝状（不是一团一团的）
+    vec2 cq = vec2(hit.x * 0.010, hit.y * 0.038);
+    float n = ssNoise2(cq) * 0.55 + ssNoise2(cq * 2.3 + 5.7) * 0.30
+            + ssNoise2(cq * 4.9 + 11.3) * 0.15;
+    // 越贴近地平线视线越"侧看"这层云，丝会被拉成一整条亮带 —— 按仰角淡掉
+    float upFade = smoothstep(0.04, 0.22, worldDir.y);
+    float a = clamp((n - 0.64) * 4.5, 0.0, 1.0) * farFade * upFade * 0.40;
+
+    if (a < 0.004) return vec3(0.0);
+
+    vec3 col = ambientColor * 0.55 + sunColor * 0.62;
+    trans = 1.0 - a;
+    return col * a;
+}
+
+// 两层合成：卷云在远处（先算），积云在近处（后盖上去）
+vec3 ssCloudFlat(vec3 worldDir, vec3 camPos, vec3 sunDir, float t,
+                 vec3 sunColor, vec3 ambientColor, out float transmittance) {
+    float tCum, tCir;
+    vec3 cir = ssCirrus(worldDir, camPos, t, sunColor, ambientColor, tCir);
+    vec3 cum = ssCumulus(worldDir, camPos, sunDir, t, sunColor, ambientColor, tCum);
+    // 最终 final 会做 color*T + col：两层叠加要合成成一组 T / col
+    transmittance = tCir * tCum;
+    return cir * tCum + cum;
 }
 
 // ---------------- 正圆日月 ----------------
-// 形状与数值照 ComplementaryUnbound r5.9.3 的最高配（SUN_MOON_STYLE 3）：
-//   sunSizeFactor1 = 0.9983 → 圆盘角半径 3.34°
-//   亮度沿 cos 线性衰减（不是硬边 + 临边昏暗），边缘很柔
-//   叠 GetHorizonFactor：天体越贴近地平线越淡，落到地平线以下直接不画
-//   月亮按 moonPhase 挖出月相，亏月与盈月换边
 //
-// 擦除圈的取色策略（两次踩坑后定稿）：
-//   1) 优先从擦除圈外沿采"确认是天空"的像素 —— 这样能把那片天空的
-//      渐变、夕照、星星原样保下来，视觉上最无缝。
-//   2) 采不到（地平线附近圈外全是地形）时，改用解析天空色
-//      ssSkyGradient(fogColor → skyColor)。skyColor 是 Iris 给的原版天空色
-//      （已含昼夜与天气），地平线附近它和 fogColor 几乎一致，所以也不会脱色。
-//   关键：两条路径都不会把地形色抄进来，所以放射条纹在结构上不可能再出现；
-//   而第 2 条保证了"一定有颜色可用"，原版方块日月在任何时间都会被盖住。
-//
-// 天空像素判定。门限必须是 0.99995 而不是 0.9995：
-// 归一化深度 ≈ 1 - near/z，near=0.05 时 0.9995 只对应 100 格外，
-// 也就是说 100 格以外的所有地形都会被误判成"天空"。
-// 0.99995 对应约 1000 格外，远超渲染距离，才能真正只圈住天空。
-bool ssSkyPixel(sampler2D depthTex, sampler2D depthTex1, vec2 p) {
-    float z0 = texture2D(depthTex, p).r;
-    if (z0 < 0.99995) return false;
-    float z1 = texture2D(depthTex1, p).r;
-    if (z1 <= 1.0e-6) return true;      // 加载器未绑定 depthtex1 → 退回 z0
-    return z1 >= 0.99995;
-}
+// 【v1.8.0】原来的 ssCelestialDisc / ssSkyPixel / ssHorizonFactor 整块删掉了。
+// 那套"擦除圈"的前提是原版方块日月会出现在 colortex0 的天空里 —— 现在这个前提
+// 已经不成立：gbuffers_skytextured 在源头就把日月四边形 discard 了。
+// 圆盘现在由 include/ss_celsky.glsl 里的 ssCelestialBody 直接叠加绘制。
 
-// 照 Complementary GetHorizonFactor（SUN_MOON_HORIZON 开启的那一支）：
-// 天体高度 +0.10 以上为 1，-0.10 以下为 0，中间平滑过渡。
-float ssHorizonFactor(float elev) {
-    float h = clamp((elev + 0.10) * 10.0, 0.0, 1.0);
-    h = h * h;
-    return h * h * (3.0 - 2.0 * h);
-}
-
-// phase：-1 = 太阳（不挖月相）；0..7 = 月亮相位（0 满月 / 4 新月）
-vec3 ssCelestialDisc(vec3 color, vec2 uv, vec3 viewDir, vec3 lightDir, vec3 dirW,
-                     vec3 sunDirW, vec3 horizonCol, vec3 glowColor,
-                     sampler2D sceneTex, sampler2D depthTex, sampler2D depthTex1,
-                     vec2 texel, mat4 proj,
-                     vec3 discColor, float cosEdge, float eraseAngle,
-                     float haloAmount, float celElevW, int phase) {
-#ifdef SS_ENABLE_ROUND_SUN
-    // 【v1.7.5】这里原来用的是 dirW.y —— 那是"当前这个像素"的仰角，不是天体的仰角！
-    // 于是只要像素落在屏幕上地平线以下（日落时太阳的像素几乎全在那一带），
-    // 函数就直接 return：既不算圆盘、也不擦原版方块日月，方块日月就这么露出来了。
-    // 现在改用 celElevW（天体自身的世界仰角，由调用方算好传进来），
-    // 并且把"不画"和"不擦"拆开：只有天体掉到地平线约 33° 以下才彻底收工，
-    // 圆盘本体的亮度仍然由 hf 压到 0。
-    if (celElevW < -0.55) return color;
-    float hf = ssHorizonFactor(celElevW);
-
-    float cosA = dot(normalize(viewDir), normalize(lightDir));
-    if (cosA <= cos(eraseAngle * 1.65)) {
-        return color;                                   // 离得远，完全不碰
-    }
-
-    vec3 d = normalize(lightDir);
-    vec2 cUV = ssProjectToScreen(d, proj);
-    if (cUV.x < -0.5 || cUV.x > 1.5 || cUV.y < -0.5 || cUV.y > 1.5) return color;
-
-    // 擦除圈的屏幕半径：把方向绕垂直轴转一个角度再投影
-    vec3 axis = normalize(cross(d, abs(d.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
-    vec3 edgeDir = normalize(d * cos(eraseAngle) + axis * sin(eraseAngle));
-    float rPx = length((ssProjectToScreen(edgeDir, proj) - cUV) / texel);
-    if (rPx < 2.0) return color;
-
-    float pd = length((uv - cUV) / texel) / rPx;
-    if (pd > 1.34) return color;
-
-    // 圆盘自身的屏幕半径（用来把像素坐标归一化到圆盘坐标系）
-    vec3 discEdge = normalize(d * cosEdge + axis * sin(max(cosEdge, 1.0e-4)));
-    float rDisc = length((ssProjectToScreen(discEdge, proj) - cUV) / texel);
-
-    // ---- 取色：先采真天空，失败就解析算 ----
-    float rOut = rPx * 1.12;
-    vec3 sky = vec3(0.0);
-    float valid = 0.0;
-
-    vec2 awayV = uv - cUV;
-    float awayL = length(awayV);
-    vec2 uvA = (awayL > 1.0e-6) ? cUV + awayV / awayL * (rOut * texel)
-                               : cUV + vec2(0.0, rOut * texel);
-    uvA = clamp(uvA, vec2(0.002), vec2(0.998));
-    if (ssSkyPixel(depthTex, depthTex1, uvA)) {
-        sky = texture2D(sceneTex, uvA).rgb;
-        valid = 1.0;
-    }
-
-    if (valid < 1.0) {
-        // 环上取 8 点求平均（不再取 min）：min 会把更高处更蓝的天空当成擦除色，
-        // 在雾带里糊出一块比周围更蓝的斑。平均值更贴近这一圈的真实均值。
-        for (int i = 0; i < 8; i++) {
-            float a = float(i) * 0.7853982;
-            vec2 ps = clamp(cUV + vec2(cos(a), sin(a)) * (rOut * texel),
-                            vec2(0.002), vec2(0.998));
-            if (!ssSkyPixel(depthTex, depthTex1, ps)) continue;
-            sky += texture2D(sceneTex, ps).rgb;
-            valid += 1.0;
-        }
-        if (valid > 0.0) sky /= valid;
-    }
-
-    if (valid < 1.0) {
-        // 解析天空：地平线附近的还原度最高（fogColor 本来就是那里的颜色）
-        vec3 zen = max(skyColor, horizonCol * 0.35);
-        sky = ssSkyGradient(normalize(dirW), horizonCol, zen, sunDirW, glowColor);
-    }
-
-    // ---- 圆盘本体：cos 线性衰减，中心最亮、边缘归零 ----
-    float u = clamp((cosA - cosEdge) / max(1.0 - cosEdge, 1.0e-7), 0.0, 1.0);
-    float halo = pow(clamp(cosA, 0.0, 1.0), 260.0) * haloAmount;
-
-    // ---- 月相：在圆盘坐标系里用椭圆明暗界线切出月牙 ----
-    float phaseMask = 1.0;
-    if (phase >= 0 && phase <= 7) {
-        // 亮面比例：0 满月 → 4 新月 → 7 盈凸
-        float lit = 1.0 - (phase <= 4 ? float(phase) : float(8 - phase)) * 0.25;
-        if (lit < 0.99) {
-            vec2 sp = (uv - cUV) / (texel * max(rDisc, 1.0));
-            float sgn = (phase > 4) ? -1.0 : 1.0;          // 亏月 / 盈月换边
-            float kk = 1.0 - 2.0 * lit;                    // -1 全亮 … +1 全暗
-            float edge = kk * sqrt(max(1.0 - min(sp.y * sp.y, 1.0), 0.0));
-            phaseMask = smoothstep(0.0, 0.16, sp.x * sgn - edge);
-            phaseMask = mix(1.0, phaseMask, smoothstep(0.02, 0.20, 1.0 - lit));
-        }
-    }
-
-    vec3 body = discColor * u * hf * phaseMask;
-    vec3 target = sky + body + discColor * halo * hf;
-
-    // 向外羽化：正好盖住原版方块日月，外加一圈渐变过渡，接缝看不见
-    float m = smoothstep(1.30, 1.04, pd);
-    return mix(color, target, m);
-#else
-    return color;
-#endif
-}
 
 #endif

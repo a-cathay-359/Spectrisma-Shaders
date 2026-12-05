@@ -122,9 +122,11 @@ void main() {
     // 注意是加到最终颜色上、不是加到 light 里 —— 加进 light 会被
     // albedo 再乘一遍，深色方块的高光会直接消失。
     vec3 vW = normalize(mat3(gbufferModelViewInverse) * normalize(-viewPos));
-    vec3 spec = ssPBRSpecular(albedo.rgb, snapN, vW, lightDirW, 0.0, 0.78,
+    // v1.7.6：原来 6.0 / 0.55 的配置在建筑群里会把整个受光面推到纯白，
+    // 现在粗糙度提到 0.86（高光斑更大更柔），并且上限与强度都往下压。
+    vec3 spec = ssPBRSpecular(albedo.rgb, snapN, vW, lightDirW, 0.0, 0.86,
                               lightTint * (shadow * 0.85));
-    specAdd = min(spec, vec3(6.0)) * 0.55;
+    specAdd = min(spec, vec3(1.8)) * 0.30;
 #endif
 #else
     vec3 light = blockL + skyL * shadow;

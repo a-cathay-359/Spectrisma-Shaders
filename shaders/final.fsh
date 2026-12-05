@@ -13,6 +13,7 @@
 #include "/include/ss_filter.glsl"
 #include "/include/ss_post.glsl"
 #include "/include/ss_atmosphere.glsl"
+#include "/include/ss_celsky.glsl"
 
 uniform sampler2D colortex0;
 uniform sampler2D depthtex0;
@@ -115,30 +116,20 @@ void main() {
 #endif
 
     // ---------- 正圆日月（中 / 高配） ----------
-    // 角半径 3.34°（Complementary 同款）；外面套一个 13.5° 的擦除圈，
-    // 把原版方块日月换成周围天空色，只留中间那个圆盘
+    // 角半径 3.34°（Complementary 同款）。原版方块日月已经不会出现在天空里了：
+    // gbuffers_skytextured 在源头把它们 discard 掉了，所以这里只画自己的圆盘，
+    // 不需要任何擦除圈。
 #ifdef SS_ENABLE_ROUND_SUN
     if (isSky) {
         vec3 skyDir = normalize(ssReconstructView(uv, 1.0, gbufferProjectionInverse));
         vec3 skyDirW = normalize(mat3(gbufferModelViewInverse) * skyDir);
         vec3 sunDirW = normalize(mat3(gbufferModelViewInverse) * sunPosition);
+        vec3 moonDirW = normalize(mat3(gbufferModelViewInverse) * moonPosition);
 
-        // 0.9983（3.34° 圆盘）+ 13.5° 擦除圈。
-        // 【v1.7.5】擦除不再随天体落到地平线以下而停止（见 ss_atmosphere 里的 elev 门限），
-        // 只是圆盘本体被地平线因子压到 0 —— 原版方块日月仍然会被抹掉。
-        // 擦除圈从 12° 放大到 13.5°，给投影误差留余量。
-        // 天体自身的世界仰角（不能用像素的 dirW.y，见 ss_atmosphere 里的注释）
-        float sunElevW = normalize(mat3(gbufferModelViewInverse) * sunPosition).y;
-        float moonElevW = normalize(mat3(gbufferModelViewInverse) * moonPosition).y;
-
-        color = ssCelestialDisc(color, uv, skyDir, sunPosition, skyDirW, sunDirW,
-                                fogColor, vec3(1.00, 0.80, 0.52) * 0.55,
-                                colortex0, depthtex0, depthtex1, texel, gbufferProjection,
-                                vec3(1.00, 0.92, 0.76) * 3.4, 0.9983, 0.235, 0.16, sunElevW, -1);
-        color = ssCelestialDisc(color, uv, skyDir, moonPosition, skyDirW, sunDirW,
-                                fogColor, vec3(0.55, 0.64, 0.92) * 0.10,
-                                colortex0, depthtex0, depthtex1, texel, gbufferProjection,
-                                vec3(0.74, 0.81, 1.00) * 1.4, 0.9983, 0.235, 0.10, moonElevW, moonPhase);
+        color = ssCelestialBody(color, skyDirW, sunDirW, uv, texel, gbufferProjection,
+                                vec3(1.00, 0.92, 0.76) * 3.4, 0.9983, 0.16, sunDirW.y, -1);
+        color = ssCelestialBody(color, skyDirW, moonDirW, uv, texel, gbufferProjection,
+                                vec3(0.74, 0.81, 1.00) * 1.4, 0.9983, 0.10, moonDirW.y, moonPhase);
     }
 #endif
 
@@ -221,7 +212,7 @@ void main() {
 
     // ---------- 泛光（高配） ----------
 #ifdef SS_ENABLE_BLOOM
-    color += ssBloom(colortex0, uv, texel, 0.82) * 0.28;
+    color += ssBloom(colortex0, uv, texel, 0.90) * 0.20;
 #endif
 
     // ---------- 色调映射 / 滤镜 / 玩家滑块 ----------
